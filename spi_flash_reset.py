@@ -4,7 +4,16 @@
 Patch the SUEX BMS SPI flash memory chip to reset the full and partial charge counters,
 manufacture date, and total Amp-hours tracked.
 
-This is intended to be done after the li-ion cells in a battery pack have been replaced.
+Block 1 (0x000000, 31 bytes + CRC32): Zeroes both 64-bit Amp-hour accumulators (0x00..0x0F)
+and primary full charge cycles (0x10..0x13), while preserving S/P/Profile (0x14..0x16) and
+their derived pack parameters (0x17..0x1E).
+
+Block 2 (0x200000, 45 bytes + CRC32): Updates the manufacture date (0x11..0x16) and zeroes
+mirrored full and partial charge cycles (0x17..0x1A), while preserving serial number
+(0x02..0x0D) and S/P/Profile config (0x0E..0x10).
+
+Note: Sending :DELB followed by :SETB over UART performs this same reset and re-provisioning
+on both Block 1 and Block 2 without requiring direct SPI flash access.
 """
 
 import argparse

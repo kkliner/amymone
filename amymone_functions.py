@@ -12,6 +12,8 @@ R003 = b"R003"  # Request 3
 R004 = b"R004"  # Request 4
 R005 = b"R005"  # Request 5 
 SETD = b"SETD"  # Set Date
+DELB = b"DELB"  # Delete Battery Info
+SETB = b"SETB"  # Set Battery Information
 
 # Command constants
 CMD_HEADER = b":"
@@ -23,6 +25,8 @@ D002 = b"D002"  # Data 2
 D003 = b"D003"  # Data 3
 D004 = b"D004"  # Data 4
 D005 = b"D005"  # Data 5
+DELDONE = b"DELDONE"    # Delete Battery Log Done
+SETBOK = b"SETBOK"  # Confirm Battery Info Set
 
 # Response constants
 RESP_FOOTER = b"END" + CMD_FOOTER
@@ -51,16 +55,46 @@ BMS_STATUS_BITS: dict[int, tuple[str, str]] = {
     1: ("MOSFET_CHG_OFF", "MOSFET_CHG_ON"),
 }
 
+CELL_PROFILES: dict[int, dict[str, Any]] = {
+    0: {
+        "cell_capacity_mah": 3070,
+        "cell_resistance_tenth_mohm": 1040,
+        "cell_resistance_mohm": 104.0,
+        "description": "Li-ion 3070 mAh (104.0 mΩ)",
+    },
+    1: {
+        "cell_capacity_mah": 2900,
+        "cell_resistance_tenth_mohm": 430,
+        "cell_resistance_mohm": 43.0,
+        "description": "Li-ion 2900 mAh (43.0 mΩ, Default)",
+    },
+    2: {
+        "cell_capacity_mah": 2050,
+        "cell_resistance_tenth_mohm": 250,
+        "cell_resistance_mohm": 25.0,
+        "description": "Li-ion 2050 mAh (25.0 mΩ, High-Drain)",
+    },
+    3: {
+        "cell_capacity_mah": 3350,
+        "cell_resistance_tenth_mohm": 440,
+        "cell_resistance_mohm": 44.0,
+        "description": "Li-ion 3350 mAh (44.0 mΩ)",
+    },
+    4: {
+        "cell_capacity_mah": 2850,
+        "cell_resistance_tenth_mohm": 470,
+        "cell_resistance_mohm": 47.0,
+        "description": "Li-ion 2850 mAh (47.0 mΩ)",
+    },
+    5: {
+        "cell_capacity_mah": 3200,
+        "cell_resistance_tenth_mohm": 520,
+        "cell_resistance_mohm": 52.0,
+        "description": "Li-ion 3200 mAh (52.0 mΩ)",
+    },
+}
 
-def decode_battery_config(battery_config: bytes | bytearray) -> dict[str, int]:
-    """Decode the 3-byte :D003 batteryConfig field into pack topology and cell type."""
-    if len(battery_config) != 3:
-        raise ValueError(f"Expected 3-byte battery_config, got {len(battery_config)} bytes")
-    return {
-        "cells_in_serial": battery_config[0],
-        "cells_in_parallel": battery_config[1],
-        "cells_type": battery_config[2],
-    }
+NOMINAL_CELL_VOLTAGE = 3.6  # Standard Li-ion nominal cell voltage (V)
 
 
 def decode_alarm_codes(alarm_code: bytes | bytearray | int) -> list[str]:
@@ -86,6 +120,67 @@ def decode_bms_status(bms_status: bytes | bytearray | int) -> list[str]:
         on_label if (mask & (1 << bit)) else off_label
         for bit, (off_label, on_label) in BMS_STATUS_BITS.items()
     ]
+
+
+def decode_battery_config(battery_config: bytes | bytearray) -> dict[str, Any]:
+    """
+    Decode the 3-byte BMS batteryConfig field [S, P, Profile] into pack specs.
+      - Byte 0: Series cell count (S, valid firmware range 5..12)
+      - Byte 1: Parallel cell count (P, valid firmware range >= 2)
+      - Byte 2: Cell profile index (0..5 populated in flash; 6..7 zero-initialized)
+    """
+    if len(battery_config) != 3:
+        raise ValueError(f"battery_config must be 3 bytes, got {len(battery_config)}")
+
+    series_cells = battery_config[0]
+    parallel_cells = battery_config[1]
+    profile_id = battery_config[2]
+
+    profile = CELL_PROFILES.get(profile_id)
+    if series_cells == 0 and parallel_cells == 0:
+        cell_capacity_mah = 0
+        pack_capacity_mah = 0
+        pack_capacity_ah = 0.0
+        pack_resistance_mohm = 0.0
+        profile_description = "Unconfigured / Blank"
+    elif profile is not None and parallel_cells > 0:
+        cell_capacity_mah = profile["cell_capacity_mah"]
+        pack_capacity_mah = cell_capacity_mah * parallel_cells
+        pack_capacity_ah = round(pack_capacity_mah / 1000.0, 2)
+        pack_resistance_mohm = round(
+            (profile["cell_resistance_mohm"] / parallel_cells) * series_cells, 2
+        )
+        profile_description = profile["description"]
+    else:
+        cell_capacity_mah = 0
+        pack_capacity_mah = 0
+        pack_capacity_ah = 0.0
+        pack_resistance_mohm = 0.0
+        profile_description = f"Unknown / Uninitialized Profile ({profile_id})"
+
+    return {
+        "series_cells": series_cells,
+        "parallel_cells": parallel_cells,
+        "profile_id": profile_id,
+        "profile_description": profile_description,
+        "cell_capacity_mah": cell_capacity_mah,
+        "pack_capacity_mah": pack_capacity_mah,
+        "pack_capacity_ah": pack_capacity_ah,
+        "nominal_voltage_v": round(series_cells * NOMINAL_CELL_VOLTAGE, 2),
+        "estimated_pack_resistance_mohm": pack_resistance_mohm,
+    }
+
+
+def encode_battery_config(series_cells: int, parallel_cells: int, profile_id: int) -> bytes:
+    """Validate and pack [S, P, Profile] into the 3-byte battery_config payload for :SETB."""
+    if not (5 <= series_cells <= 12):
+        raise ValueError(f"series_cells (S) must be 5..12, got {series_cells}")
+    if parallel_cells < 2:
+        raise ValueError(f"parallel_cells (P) must be >= 2, got {parallel_cells}")
+    if profile_id not in CELL_PROFILES:
+        raise ValueError(f"profile_id must be one of {list(CELL_PROFILES)}, got {profile_id}")
+
+    return bytes([series_cells, parallel_cells, profile_id])
 
 
 def crc32(data: bytes | bytearray) -> int:
@@ -499,5 +594,90 @@ def parse_setd(buffer: bytes | bytearray) -> dict[str, Any]:
         "header": bytes(frame[0:5]).decode("ascii"),
         "status": bytes(frame[5:7]).decode("ascii"),
         "end_terminator": bytes(frame[7:9]),
+    }
+
+def build_delb() -> bytes:
+    """
+    Build a :DELB command frame to wipe stored battery identity, config, and cycle counters.
+
+    Physically erases both SPI flash Block 1 (0x000000: cumulative Amp-hours, full charge
+    cycles, and S/P/Profile config) and Block 2 (0x200000: serial number, mirrored S/P/Profile
+    config, manufacture date, and cycle counters), and zeroes the 45-byte (0x2D) in-RAM
+    battery block (0x1FFFFF6C..0x1FFFFF98). Does NOT erase the event logs at
+    0x1000 or 0x100000 (use :DELF for log erasure).
+    """
+    return frame_formatter(DELB)
+
+
+def parse_deldone(buffer: bytes | bytearray) -> dict[str, Any]:
+    """Locate and parse a :DELDONE confirmation frame.
+
+    This is an acknowledgment with no data payload.
+    """
+    frame = extract_response_frame(buffer, DELDONE, 10)
+
+    return {
+        "header": bytes(frame[0:8]).decode("ascii"),  # ":DELDONE"
+        "end_terminator": bytes(frame[8:]),            # "\r\n"
+    }
+
+
+def build_setb(
+    serial_number: str,
+    series_cells: int,
+    parallel_cells: int,
+    profile_id: int,
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+) -> bytes:
+    """
+    Build a :SETB command frame to provision battery identity, pack topology, and manufacture date.
+
+    Writes the 21-byte payload into BMS RAM (0x1FFFFF6E..0x1FFFFF82), binds the 12-byte
+    serial/MAC on the BLE module, persists Block 2 (0x200000, 45 bytes + CRC32), and
+    initializes Block 1 (0x000000, 31 bytes + CRC32) with zeroed cycle/Amp-hour
+    counters and derived pack parameters.
+
+    Args:
+        serial_number: Up to 12 ASCII characters (padded with '\\x00' to 12 bytes).
+        series_cells: Number of series cells (S, valid firmware range 5..12).
+        parallel_cells: Number of parallel cells (P, valid firmware range >= 2).
+        profile_id: Cell chemistry/capacity profile index (0..5).
+        year: Manufacture year (2000..2099), packed as little-endian uint16 (<H).
+        month: Manufacture month (1..12).
+        day: Manufacture day (1..31).
+        hour: Manufacture hour (0..23).
+        minute: Manufacture minute (0..59).
+    """
+    serial_bytes = serial_number.encode("ascii")
+    if len(serial_bytes) > 12:
+        raise ValueError(f"Serial number exceeds 12 bytes: {len(serial_bytes)}")
+
+    encoded_config = encode_battery_config(series_cells, parallel_cells, profile_id)
+
+    if not (2000 <= year <= 2099):
+        raise ValueError(f"Year out of nominal range (2000..2099): {year}")
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        raise ValueError(f"Invalid month/day: {month}/{day}")
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Invalid hour/minute: {hour}:{minute}")
+
+    raw_payload = (
+        serial_bytes.ljust(12, b"\x00")
+        + encoded_config
+        + struct.pack("<HBBBB", year, month, day, hour, minute)
+    )
+    return frame_formatter(SETB + raw_payload)
+
+
+def parse_setb(buffer: bytes | bytearray) -> dict[str, Any]:
+    """Locate and parse a :SETBOK acknowledgement frame."""
+    frame = extract_response_frame(buffer, SETBOK, len(SETBOK))
+    return {
+        "header": bytes(frame[0:7]).decode("ascii"),
+        "ok": True,
     }
 
