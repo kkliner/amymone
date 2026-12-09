@@ -777,7 +777,12 @@ def parse_status_heartbeat(buffer: bytes | bytearray) -> dict[str, Any]:
 
     field_s = bytes.fromhex(frame[1:5].decode("ascii"))
     field_a = bytes.fromhex(frame[6:10].decode("ascii"))
+    expected_checksum = sum(frame[0:10]) & 0xFF
     checksum = int(frame[11:13].decode("ascii"), 16)
+    if checksum != expected_checksum:
+        raise ValueError(
+            f"Status heartbeat checksum mismatch: expected 0x{expected_checksum:02X}, got 0x{checksum:02X}"
+        )
 
     return {
         "header": "S",
