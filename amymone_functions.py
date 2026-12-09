@@ -78,7 +78,7 @@ CELL_PROFILES: dict[int, dict[str, Any]] = {
         "cell_capacity_mah": 2050,
         "cell_resistance_tenth_mohm": 250,
         "cell_resistance_mohm": 25.0,
-        "description": "Li-ion 2050 mAh (25.0 mΩ, High-Drain)",
+        "description": "Li-ion 2050 mAh (25.0 mΩ)",
     },
     3: {
         "cell_capacity_mah": 3350,
@@ -438,7 +438,7 @@ def parse_d005(
 
     Unique validation strategy:
     1. Structural markers: ':D005' header, 'L' length marker, 'X' checksum marker,
-       ':D005END\\r\\n' terminator, and per-record 'A'/'D' field markers.
+       ':D005END\r\n' terminator, and per-record 'A'/'D' field markers.
     2. Record count cross-check: Adjusts for the protocol's 102-byte (0x66) vs.
        103-byte length-header scaling offset to verify the expected record count
        against the received payload length.
@@ -656,13 +656,13 @@ def build_setb(
     """
     Build a :SETB command frame to provision battery identity, pack topology, and manufacture date.
 
-    Writes the 21-byte payload into BMS RAM (0x1FFFFF6E..0x1FFFFF82), binds the 12-byte
+    Writes the 21-byte payload into BMS RAM, binds the 12-byte
     serial/MAC on the BLE module, persists Block 2 (0x200000, 45 bytes + CRC32), and
     initializes Block 1 (0x000000, 31 bytes + CRC32) with zeroed cycle/Amp-hour
     counters and derived pack parameters.
 
     Args:
-        serial_number: Up to 12 ASCII characters (padded with '\\x00' to 12 bytes).
+        serial_number: Up to 12 ASCII characters (padded with '\x00' to 12 bytes).
         series_cells: Number of series cells (S, valid firmware range 5..12).
         parallel_cells: Number of parallel cells (P, valid firmware range >= 2).
         profile_id: Cell chemistry/capacity profile index (0..5).
@@ -706,14 +706,14 @@ def build_srst() -> bytes:
     """
     Build an :SRST command frame to gracefully flush state and warm-reboot the BMS.
 
-    1. State 0 -> 1: Queues :PWRDWN\\r\\n on Channel 0 (DAT_2000006b |= 0x20).
-    2. State 1 -> 2 -> 3: Waits for :PWRDWN\\r\\n UART transmission + hardware delay timer.
+    1. State 0 -> 1: Queues :PWRDWN\r\n.
+    2. State 1 -> 2 -> 3: Waits for :PWRDWN\r\n UART transmission + hardware delay timer.
     3. State 3 (in main): Flushes pending fault/event logs (0x001000) and a final
        telemetry snapshot (0x100000), saves the 45-byte (0x2D) battery config and
-       31-byte (0x1F) counter blocks to SPI flash, writes reset reason 8 to
-       SCU_GENERAL->GPR0[11:8] (0x50004010), and triggers NVIC_SystemReset.
+       31-byte (0x1F) counter blocks to SPI flash, writes reset reason 8 and 
+       triggers NVIC_SystemReset.
 
-    Note: Listen for :PWRDWN\\r\\n as confirmation before the BMS disconnects/reboots.
+    Note: Listen for :PWRDWN\r\n as confirmation before the BMS disconnects/reboots.
     """
     return frame_formatter(SRST)
 
@@ -781,11 +781,11 @@ def parse_status_heartbeat(buffer: bytes | bytearray) -> dict[str, Any]:
 
     return {
         "header": "S",
-        "bms_status_raw": field_s,                                # Ram1fffff6a (2 bytes)
+        "bms_status_raw": field_s,
         "bms_status_code": int.from_bytes(field_s, "little"),     # u16 LE status bitmask
         "bms_status": decode_bms_status(field_s),                 # Decoded MOSFET state labels
         "separator": "A",
-        "alarm_code_raw": field_a,                                # Ram1fffff68 (2 bytes)
+        "alarm_code_raw": field_a,
         "alarm_code": int.from_bytes(field_a, "little"),          # u16 LE alarm bitmask
         "alarms": decode_alarm_codes(field_a),                    # Decoded ALARM_CODES list
         "checksum_header": "X",
