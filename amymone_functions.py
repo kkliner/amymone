@@ -12,8 +12,10 @@ R003 = b"R003"  # Request 3
 R004 = b"R004"  # Request 4
 R005 = b"R005"  # Request 5 
 SETD = b"SETD"  # Set Date
-DELB = b"DELB"  # Delete Battery Info
-SETB = b"SETB"  # Set Battery Information
+DELB = b"DELB"  # Delete Battery Data
+SETB = b"SETB"  # Set Battery Data
+DELF = b"DELF"  # Delete Battery Faults and Events
+SRST = b"SRST"  # Reset the BMS
 
 # Command constants
 CMD_HEADER = b":"
@@ -26,7 +28,11 @@ D003 = b"D003"  # Data 3
 D004 = b"D004"  # Data 4
 D005 = b"D005"  # Data 5
 DELDONE = b"DELDONE"    # Delete Battery Log Done
-SETBOK = b"SETBOK"  # Confirm Battery Info Set
+SETBOK = b"SETBOK"  # Confirm Battery Data Set
+SETDOK = b"SETDOK"  # Confirm Date Set
+PWRDWN = b"PWRDWN"  # BMS Powering Down
+RDY = b"RDY"        # BMS is Ready on Power Up
+NOBATTDATA = b"NOBATTDATA"  # No Battery Data Set
 
 # Response constants
 RESP_FOOTER = b"END" + CMD_FOOTER
@@ -223,7 +229,7 @@ def extract_response_frame(
 ) -> bytes:
     """Locate and validate the header, footer, and checksum of a response frame."""
     expected_header = CMD_HEADER + resp_code
-    expected_footer = expected_header + RESP_FOOTER  # e.g. b":D001END\r\n" (10 bytes)
+    expected_footer = expected_header + RESP_FOOTER  # e.g. b":D00xEND\r\n" (10 bytes)
 
     start = buffer.find(expected_header)
     if start == -1:
@@ -583,7 +589,7 @@ def build_setd(year: int, month: int, day: int, hour: int, minute: int) -> bytes
 
 def parse_setd(buffer: bytes | bytearray) -> dict[str, Any]:
     """Locate and validate a :SETDOK acknowledgment frame."""
-    SETD_ACK = CMD_HEADER + SETD + b"OK" + CMD_FOOTER  # b":SETDOK\r\n"
+    SETD_ACK = CMD_HEADER + SETDOK + CMD_FOOTER  # b":SETDOK\r\n"
     start = buffer.find(SETD_ACK)
     if start == -1:
         raise ValueError(f"Acknowledgment {SETD_ACK!r} not found in buffer")
@@ -607,6 +613,20 @@ def build_delb() -> bytes:
     0x1000 or 0x100000 (use :DELF for log erasure).
     """
     return frame_formatter(DELB)
+
+
+def build_delf() -> bytes:
+    """
+    Build a :DELF command frame to wipe stored fault/event and periodic telemetry logs.
+
+    Physically erases both SPI flash circular log partitions:
+    - Partition 1 (0x001000..0x0FFFF8): 8-byte fault/event log entries.
+    - Partition 2 (0x100000..0x1FFFF4): 103-byte (0x67) periodic telemetry snapshots.
+
+    Does NOT erase battery identity, S/P/Profile config, or cycle counters at
+    0x000000 or 0x200000 (use :DELB for config erasure). Responds with :DELDONE\r\n.
+    """
+    return frame_formatter(DELF)
 
 
 def parse_deldone(buffer: bytes | bytearray) -> dict[str, Any]:
@@ -679,5 +699,96 @@ def parse_setb(buffer: bytes | bytearray) -> dict[str, Any]:
     return {
         "header": bytes(frame[0:7]).decode("ascii"),
         "ok": True,
+    }
+
+
+def build_srst() -> bytes:
+    """
+    Build an :SRST command frame to gracefully flush state and warm-reboot the BMS.
+
+    1. State 0 -> 1: Queues :PWRDWN\\r\\n on Channel 0 (DAT_2000006b |= 0x20).
+    2. State 1 -> 2 -> 3: Waits for :PWRDWN\\r\\n UART transmission + hardware delay timer.
+    3. State 3 (in main): Flushes pending fault/event logs (0x001000) and a final
+       telemetry snapshot (0x100000), saves the 45-byte (0x2D) battery config and
+       31-byte (0x1F) counter blocks to SPI flash, writes reset reason 8 to
+       SCU_GENERAL->GPR0[11:8] (0x50004010), and triggers NVIC_SystemReset.
+
+    Note: Listen for :PWRDWN\\r\\n as confirmation before the BMS disconnects/reboots.
+    """
+    return frame_formatter(SRST)
+
+
+def parse_pwrdwn(buffer: bytes | bytearray) -> dict[str, Any]:
+    """Locate and parse a :PWRDWN event frame.
+
+    Transmitted before the BMS flushes logs/counters to SPI flash and
+    either powers down, warm-reboots (:SRST), or enters
+    firmware update mode (:FWUD, after :FWINIT).
+    """
+    frame = extract_response_frame(buffer, PWRDWN, 9)  # ":PWRDWN\r\n"
+
+    return {
+        "header": bytes(frame[0:7]).decode("ascii"),  # ":PWRDWN"
+        "end_terminator": bytes(frame[7:]),            # "\r\n"
+    }
+
+
+def parse_rdy(buffer: bytes | bytearray) -> dict[str, Any]:
+    """Locate and parse a :RDY event frame.
+
+    Transmitted during startup initialization.
+    """
+    frame = extract_response_frame(buffer, RDY, 6)  # ":RDY\r\n"
+
+    return {
+        "header": bytes(frame[0:4]).decode("ascii"),  # ":RDY"
+        "end_terminator": bytes(frame[4:]),            # "\r\n"
+    }
+
+
+def parse_nobattdata(buffer: bytes | bytearray) -> dict[str, Any]:
+    """Locate and parse a :NOBATTDATA status frame.
+
+    Transmitted immediately after :RDY during startup if reading the battery 
+    identity/configuration block from SPI flash Block 2 fails or
+    is uninitialized (e.g., on a fresh unit or after :DELB).
+    """
+    frame = extract_response_frame(buffer, NOBATTDATA, 13)  # ":NOBATTDATA\r\n"
+
+    return {
+        "header": bytes(frame[0:11]).decode("ascii"),  # ":NOBATTDATA"
+        "end_terminator": bytes(frame[11:]),            # "\r\n"
+    }
+
+
+def parse_status_heartbeat(buffer: bytes | bytearray) -> dict[str, Any]:
+    """Locate and parse a 13-byte periodic status heartbeat packet (S<4hex>A<4hex>X<2hex>).
+
+    - Byte 0:       'S' (0x53) header
+    - Bytes 1..4:   4 ASCII hex chars encoding Ram1fffff6a (u16 LE: BMS_STATUS_BITS MOSFET state)
+    - Byte 5:       'A' (0x41) separator
+    - Bytes 6..9:   4 ASCII hex chars encoding Ram1fffff68 (u16 LE: ALARM_CODES bitmask)
+    - Byte 10:      'X' (0x58) checksum marker
+    - Bytes 11..12: 2 ASCII hex chars encoding the 1-byte checksum over bytes 0..9
+    """
+    frame = extract_response_frame(buffer, b"S", 13)
+    if frame[5:6] != b"A" or frame[10:11] != CHECKSUM_HEADER:
+        raise ValueError(f"Invalid status heartbeat framing: {bytes(frame)!r}")
+
+    field_s = bytes.fromhex(frame[1:5].decode("ascii"))
+    field_a = bytes.fromhex(frame[6:10].decode("ascii"))
+    checksum = int(frame[11:13].decode("ascii"), 16)
+
+    return {
+        "header": "S",
+        "bms_status_raw": field_s,                                # Ram1fffff6a (2 bytes)
+        "bms_status_code": int.from_bytes(field_s, "little"),     # u16 LE status bitmask
+        "bms_status": decode_bms_status(field_s),                 # Decoded MOSFET state labels
+        "separator": "A",
+        "alarm_code_raw": field_a,                                # Ram1fffff68 (2 bytes)
+        "alarm_code": int.from_bytes(field_a, "little"),          # u16 LE alarm bitmask
+        "alarms": decode_alarm_codes(field_a),                    # Decoded ALARM_CODES list
+        "checksum_header": "X",
+        "checksum": checksum,
     }
 
