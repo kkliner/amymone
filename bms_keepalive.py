@@ -56,6 +56,10 @@ def send_keepalive() -> None:
             timeout=READ_TIMEOUT_SEC,
             write_timeout=READ_TIMEOUT_SEC,
         ) as ser:
+            fd = ser.fileno()
+            attrs = termios.tcgetattr(fd)
+            attrs[2] &= ~termios.HUPCL  # cflag: disable hang-up on close
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
             ser.reset_input_buffer()
             ser.write(cmd)
             ser.flush()
