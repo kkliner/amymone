@@ -18,7 +18,7 @@ NOTE: Year endianness is OPPOSITE of the :D003 read payload (which returns year 
 NOTE: Intentional 0x0d's must be escaped by a second 0x0d to avoid incorrect CR terminator.
 
 Example Usage of Fedora 44:
-Set up the terminal interface: stty -F /dev/ttyUSB0 115200 cs8 -cstopb -parenb raw -echo
+Set up the terminal interface: stty -F /dev/ttyUSB0 115200 cs8 -cstopb -parenb raw -echo -hupcl
 Send the generated 'frame repr' over UART with: printf 'frame repr' > /dev/ttyUSB0
 Responses can be recorded with: cat /dev/ttyUSB0 > response_1.bin
 Records can be viewed with: xxd response_1.bin
