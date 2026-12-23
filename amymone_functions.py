@@ -4,6 +4,7 @@ import struct
 from typing import Any
 from datetime import datetime
 import math
+import time
 
 # Command library
 R001 = b"R001"  # Request 1
@@ -263,6 +264,41 @@ def unpack_date(data: bytes | bytearray, offset: int) -> datetime | None:
 
 def build_r001() -> bytes:
     return frame_formatter(R001)
+
+
+def send_and_receive(
+    ser: Any,
+    tx_frame: bytes,
+    resp_code: bytes,
+    has_end_tag: bool = True,
+    timeout: float = 2.0,
+    pre_tx_delay: float = 0.2,
+) -> bytes:
+    """Transmit a command frame and read until the matching response header and footer arrive."""
+    expected_header = CMD_HEADER + resp_code
+    expected_footer = (expected_header + RESP_FOOTER) if has_end_tag else CMD_FOOTER
+
+    if pre_tx_delay > 0:
+        time.sleep(pre_tx_delay)
+
+    ser.reset_input_buffer()
+    ser.write(tx_frame)
+    ser.flush()
+
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        chunk = ser.read(ser.in_waiting or 1)
+        if chunk:
+            buf.extend(chunk)
+            start_idx = buf.find(expected_header)
+            if start_idx != -1 and buf.find(expected_footer, start_idx + len(expected_header)) != -1:
+                return bytes(buf)
+
+    raise TimeoutError(
+        f"Timed out waiting for {expected_header!r}...{expected_footer!r}; "
+        f"received {len(buf)} bytes: {bytes(buf)!r}"
+    )
 
 
 def parse_d001(buffer: bytes | bytearray) -> dict[str, Any]:
