@@ -226,16 +226,17 @@ def extract_response_frame(
     resp_code: bytes,
     frame_length: int | None = None,
     verify_checksum: bool = True,
+    has_end_tag: bool = True,
 ) -> bytes:
-    """Locate and validate the header, footer, and checksum of a response frame."""
+    """Locate and validate the header, footer, and optional checksum of any BMS response."""
     expected_header = CMD_HEADER + resp_code
-    expected_footer = expected_header + RESP_FOOTER  # e.g. b":D00xEND\r\n" (10 bytes)
+    expected_footer = (expected_header + RESP_FOOTER) if has_end_tag else CMD_FOOTER
 
     start = buffer.find(expected_header)
     if start == -1:
         raise ValueError(f"Header {expected_header!r} not found in buffer")
 
-    end = buffer.find(expected_footer, start)
+    end = buffer.find(expected_footer, start + len(expected_header))
     if end == -1:
         raise ValueError(f"End terminator {expected_footer!r} not found after header")
 
@@ -246,7 +247,7 @@ def extract_response_frame(
             f"Unexpected frame length ({len(frame)} bytes); expected {frame_length} bytes"
         )
 
-    if verify_checksum:
+    if has_end_tag and verify_checksum:
         verify_frame_checksum(frame)
 
     return frame
@@ -589,18 +590,14 @@ def build_setd(year: int, month: int, day: int, hour: int, minute: int) -> bytes
 
 def parse_setd(buffer: bytes | bytearray) -> dict[str, Any]:
     """Locate and validate a :SETDOK acknowledgment frame."""
-    SETD_ACK = CMD_HEADER + SETDOK + CMD_FOOTER  # b":SETDOK\r\n"
-    start = buffer.find(SETD_ACK)
-    if start == -1:
-        raise ValueError(f"Acknowledgment {SETD_ACK!r} not found in buffer")
-
-    frame = bytes(buffer[start : start + len(SETD_ACK)])
+    frame = extract_response_frame(buffer, SETDOK, 9, has_end_tag=False)  # ":SETDOK\r\n"
 
     return {
-        "header": bytes(frame[0:5]).decode("ascii"),
-        "status": bytes(frame[5:7]).decode("ascii"),
-        "end_terminator": bytes(frame[7:9]),
+        "header": bytes(frame[0:5]).decode("ascii"),    # ":SETD"
+        "status": bytes(frame[5:7]).decode("ascii"),    # "OK"
+        "end_terminator": bytes(frame[7:9]),            # "\r\n"
     }
+
 
 def build_delb() -> bytes:
     """
@@ -634,7 +631,7 @@ def parse_deldone(buffer: bytes | bytearray) -> dict[str, Any]:
 
     This is an acknowledgment with no data payload.
     """
-    frame = extract_response_frame(buffer, DELDONE, 10)
+    frame = extract_response_frame(buffer, DELDONE, 10, has_end_tag=False)  # ":DELDONE\r\n"
 
     return {
         "header": bytes(frame[0:8]).decode("ascii"),  # ":DELDONE"
@@ -658,15 +655,15 @@ def build_setb(
 
     Writes the 21-byte payload into BMS RAM, binds the 12-byte
     serial/MAC on the BLE module, persists Block 2 (0x200000, 45 bytes + CRC32), and
-    initializes Block 1 (0x000000, 31 bytes + CRC32) with zeroed cycle/Amp-hour
-    counters and derived pack parameters.
+    persists Block 1 (0x000000, 31 bytes + CRC32) preserving existing cumulative cycle
+    counters and recalibrating remaining Amp-hours from OCV.
 
     Args:
         serial_number: Up to 12 ASCII characters (padded with '\x00' to 12 bytes).
         series_cells: Number of series cells (S, valid firmware range 5..12).
         parallel_cells: Number of parallel cells (P, valid firmware range >= 2).
         profile_id: Cell chemistry/capacity profile index (0..5).
-        year: Manufacture year (2000..2099), packed as little-endian uint16 (<H).
+        year: Manufacture year (2000..2099), packed as big-endian uint16 (>H).
         month: Manufacture month (1..12).
         day: Manufacture day (1..31).
         hour: Manufacture hour (0..23).
@@ -688,14 +685,19 @@ def build_setb(
     raw_payload = (
         serial_bytes.ljust(12, b"\x00")
         + encoded_config
-        + struct.pack("<HBBBB", year, month, day, hour, minute)
+        + struct.pack(">HBBBB", year, month, day, hour, minute)
     )
     return frame_formatter(SETB + raw_payload)
 
 
 def parse_setb(buffer: bytes | bytearray) -> dict[str, Any]:
     """Locate and parse a :SETBOK acknowledgement frame."""
-    frame = extract_response_frame(buffer, SETBOK, len(SETBOK))
+    frame = extract_response_frame(
+        buffer,
+        SETBOK,
+        frame_length=len(CMD_HEADER) + len(SETBOK) + len(CMD_FOOTER),
+        has_end_tag=False,
+    )
     return {
         "header": bytes(frame[0:7]).decode("ascii"),
         "ok": True,
@@ -725,7 +727,7 @@ def parse_pwrdwn(buffer: bytes | bytearray) -> dict[str, Any]:
     either powers down, warm-reboots (:SRST), or enters
     firmware update mode (:FWUD, after :FWINIT).
     """
-    frame = extract_response_frame(buffer, PWRDWN, 9)  # ":PWRDWN\r\n"
+    frame = extract_response_frame(buffer, PWRDWN, 9, has_end_tag=False)  # ":PWRDWN\r\n"
 
     return {
         "header": bytes(frame[0:7]).decode("ascii"),  # ":PWRDWN"
@@ -738,7 +740,7 @@ def parse_rdy(buffer: bytes | bytearray) -> dict[str, Any]:
 
     Transmitted during startup initialization.
     """
-    frame = extract_response_frame(buffer, RDY, 6)  # ":RDY\r\n"
+    frame = extract_response_frame(buffer, RDY, 6, has_end_tag=False)  # ":RDY\r\n"
 
     return {
         "header": bytes(frame[0:4]).decode("ascii"),  # ":RDY"
@@ -753,7 +755,7 @@ def parse_nobattdata(buffer: bytes | bytearray) -> dict[str, Any]:
     identity/configuration block from SPI flash Block 2 fails or
     is uninitialized (e.g., on a fresh unit or after :DELB).
     """
-    frame = extract_response_frame(buffer, NOBATTDATA, 13)  # ":NOBATTDATA\r\n"
+    frame = extract_response_frame(buffer, NOBATTDATA, 13, has_end_tag=False)  # ":NOBATTDATA\r\n"
 
     return {
         "header": bytes(frame[0:11]).decode("ascii"),  # ":NOBATTDATA"
